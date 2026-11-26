@@ -1,3 +1,10 @@
+# --- Projeto: segredos, tokens e dados (nunca versionar) ---
+.env
+.spotify_cache
+data/
+CLAUDE.md
+
+# --- Modelo Python do GitHub ---
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
