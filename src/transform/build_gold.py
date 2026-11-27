@@ -290,3 +290,52 @@ def build_training_set(con: duckdb.DuckDBPyConnection, silver_path: str | Path) 
     WHERE y IS NOT NULL
     ORDER BY started_at, ended_at, play_id
     """)
+
+
+FEATURES = [
+    "reason_start", "shuffle", "device_type", "offline", "incognito_mode",
+    "hour_local", "dow_local", "is_weekend",
+    "prev_skip", "prev_ms_played_log", "prev_reason_end", "skip_run_length",
+    "session_position", "session_minutes", "session_skip_rate", "session_labeled",
+    "gap_prev_seconds", "same_artist_prev", "same_album_prev",
+    "artist_prior_plays_log", "artist_first_time", "artist_skip_rate_smooth", "artist_prior_labeled",
+    "track_prior_plays_log", "track_skip_rate_smooth", "track_prior_labeled",
+    "artist_days_since_last", "track_days_since_last", "artist_plays_30d",
+    "user_skip_rate_7d", "user_skip_rate_30d", "user_plays_24h",
+]
+
+
+def main() -> None:
+    GOLD_DIR.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect()
+    rel = build_training_set(con, SILVER)
+    con.execute(f"COPY ({rel.sql_query()}) TO '{OUT.as_posix()}' (FORMAT PARQUET)")
+
+    src = f"read_parquet('{OUT.as_posix()}')"
+    n, skip = con.execute(f"SELECT count(*), avg(y) FROM {src}").fetchone()
+    print(f"Gold gravada em {OUT}: {n:,} plays rotulados, skip {skip:.1%}")
+
+    print("\nsplit | plays | skip | primeiras decisoes | skip nelas")
+    for row in con.execute(f"""
+        SELECT split, count(*), avg(y), avg(first_decision::INT), avg(y) FILTER (WHERE first_decision)
+        FROM {src} GROUP BY 1 ORDER BY min(started_at)
+    """).fetchall():
+        print(f"{row[0]:<5} | {row[1]:>7,} | {row[2]:.1%} | {row[3]:.1%} | {row[4]:.1%}")
+
+    print("\nskip por prev_skip:", [
+        (k, f"{v:.1%}") for k, v in con.execute(
+            f"SELECT prev_skip, avg(y) FROM {src} GROUP BY 1 ORDER BY 1 NULLS LAST").fetchall()])
+    print("skip por artist_first_time:", [
+        (k, f"{v:.1%}") for k, v in con.execute(
+            f"SELECT artist_first_time, avg(y) FROM {src} GROUP BY 1 ORDER BY 1").fetchall()])
+
+    nulls = con.execute(
+        "SELECT " + ", ".join(f"avg(({c} IS NULL)::INT)" for c in FEATURES) + f" FROM {src}"
+    ).fetchone()
+    print("\n% nulo por feature:")
+    for c, v in zip(FEATURES, nulls):
+        print(f"  {c:<26} {v:.1%}")
+
+
+if __name__ == "__main__":
+    main()
