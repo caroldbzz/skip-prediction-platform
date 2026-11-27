@@ -1,7 +1,7 @@
-"""Autentica na Web API do Spotify e confirma que os endpoints do projeto respondem.
+"""Authenticates against the Spotify Web API and checks that the project's endpoints respond.
 
-Uso:  python src/ingestion/auth_check.py
-Na primeira execução abre o navegador para você autorizar o app; o token fica em .spotify_cache.
+Usage:  python src/ingestion/auth_check.py
+The first run opens the browser so you can authorize the app; the token is cached in .spotify_cache.
 """
 from spotify_client import get_client
 
