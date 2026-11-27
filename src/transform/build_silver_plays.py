@@ -1,19 +1,19 @@
-"""Bronze -> silver: transforma o Extended Streaming History em uma tabela tipada de reproduções.
+"""Bronze -> silver: turns the Extended Streaming History into a typed table of plays.
 
-Uso:  python src/transform/build_silver_plays.py
+Usage:  python src/transform/build_silver_plays.py
 
-Entrada:  data/bronze/extended_history/Streaming_History_Audio_*.json  (export cru do Spotify)
-Saída:    data/silver/plays.parquet
+Input:   data/bronze/extended_history/Streaming_History_Audio_*.json  (raw Spotify export)
+Output:  data/silver/plays.parquet
 
-O que a silver faz (e o que NÃO faz):
-- Só músicas: podcasts/audiobooks ficam de fora (spotify_track_uri não nulo).
-- Tipagem: `ts` vira TIMESTAMP UTC. No export, `ts` é o momento em que a reprodução
-  TERMINOU; por isso derivamos `started_at = ended_at - ms_played`.
-- Privacidade: `ip_addr` é descartado já aqui; não há uso para ele no projeto.
-- Deduplicação de linhas idênticas.
-- NÃO define o rótulo de skip. O campo `skipped` do export é inconsistente entre anos
-  (zerado em 2017-2021), então ele é mantido só como `skipped_raw`; o rótulo será
-  derivado de `reason_end`/`ms_played` na camada gold.
+What silver does (and does NOT do):
+- Music only: podcasts/audiobooks are left out (spotify_track_uri not null).
+- Typing: `ts` becomes a UTC TIMESTAMP. In the export, `ts` is when the play
+  ENDED, so we derive `started_at = ended_at - ms_played`.
+- Privacy: `ip_addr` is dropped right here; nothing in the project uses it.
+- Deduplication of identical rows.
+- Does NOT define the skip label. The export's `skipped` field is inconsistent across years
+  (always false in 2017-2021), so it is kept only as `skipped_raw`; the label is
+  derived from `reason_end`/`ms_played` in the gold layer.
 """
 from pathlib import Path
 

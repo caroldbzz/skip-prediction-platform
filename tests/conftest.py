@@ -1,6 +1,6 @@
-"""Utilitários de teste: monta uma silver sintética e roda a gold sobre ela.
+"""Test helpers: build a synthetic silver table and run gold on it.
 
-Nada aqui lê `data/`: todos os testes usam reproduções inventadas.
+Nothing here reads `data/`: every test uses made-up plays.
 """
 import sys
 from datetime import datetime, timedelta
@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / "src" / "transform"))
 
 from build_gold import build_training_set  # noqa: E402
 
-# Esquema da silver (mesma ordem de colunas de build_silver_plays.py)
+# Silver schema (same column order as build_silver_plays.py)
 SILVER_COLUMNS = {
     "ended_at": "TIMESTAMP", "started_at": "TIMESTAMP", "ms_played": "BIGINT",
     "track_id": "VARCHAR", "track_name": "VARCHAR", "artist_name": "VARCHAR",
@@ -25,7 +25,7 @@ SILVER_COLUMNS = {
 
 
 def make_silver(tmp_path: Path, plays: list[dict]) -> Path:
-    """Grava uma silver sintética. Cada dict tem `start` (ISO, UTC) e `ms`; o resto é opcional."""
+    """Writes a synthetic silver table. Each dict has `start` (ISO, UTC) and `ms`; the rest is optional."""
     rows = []
     for i, p in enumerate(plays):
         p = dict(p)
@@ -56,7 +56,7 @@ def make_silver(tmp_path: Path, plays: list[dict]) -> Path:
 
 
 def run(tmp_path: Path, plays: list[dict]) -> list[dict]:
-    """Roda a gold sobre as reproduções sintéticas e devolve as linhas ordenadas por início."""
+    """Runs gold on the synthetic plays and returns the output rows sorted by start."""
     path = make_silver(tmp_path, plays)
     con = duckdb.connect()
     rel = build_training_set(con, path)

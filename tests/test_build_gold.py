@@ -1,7 +1,7 @@
-"""Testes da camada gold sobre reproduções sintéticas.
+"""Gold-layer tests on synthetic plays.
 
-Os casos de vazamento (sobreposição, tolerância, o próprio resultado) são o ponto principal:
-cada feature só pode usar o que se sabia quando a faixa começou.
+The leakage cases (overlap, tolerance, a play's own outcome) are the main point:
+every feature may only use what was known when the play started.
 """
 import math
 
@@ -10,30 +10,30 @@ import pytest
 from conftest import run
 
 
-# --- Tarefa 1: rótulo, sessões, horário local e split -------------------------------------
+# --- Task 1: label, sessions, local time and split ----------------------------------------
 
 def test_label_rule(tmp_path):
     rows = run(tmp_path, [
         dict(start="2024-03-01T12:00:00", ms=29_000, reason_end="fwdbtn"),      # 1
-        dict(start="2024-03-01T12:01:00", ms=31_000, reason_end="fwdbtn"),      # excluído
+        dict(start="2024-03-01T12:01:00", ms=31_000, reason_end="fwdbtn"),      # excluded
         dict(start="2024-03-01T12:02:00", ms=10_000, reason_end="backbtn"),     # 1
         dict(start="2024-03-01T12:03:00", ms=200_000, reason_end="trackdone"),  # 0
-        dict(start="2024-03-01T12:07:00", ms=5_000, reason_end="endplay"),      # excluído
+        dict(start="2024-03-01T12:07:00", ms=5_000, reason_end="endplay"),      # excluded
     ])
     assert [r["y"] for r in rows] == [1, 1, 0]
 
 
 def test_sessions_break_after_30_min_and_tolerate_overlap(tmp_path):
     rows = run(tmp_path, [
-        dict(start="2024-03-01T12:00:00", ms=600_000),   # termina 12:10
-        dict(start="2024-03-01T12:05:00", ms=60_000),    # sobreposta: mesma sessão
-        dict(start="2024-03-01T12:40:01", ms=60_000),    # 30 min e 1 s após 12:10 -> nova
+        dict(start="2024-03-01T12:00:00", ms=600_000),   # ends 12:10
+        dict(start="2024-03-01T12:05:00", ms=60_000),    # overlapping: same session
+        dict(start="2024-03-01T12:40:01", ms=60_000),    # 30 min 1 s after 12:10 -> new session
     ])
     assert rows[0]["session_id"] == rows[1]["session_id"] != rows[2]["session_id"]
 
 
 def test_split_uses_local_year(tmp_path):
-    rows = run(tmp_path, [dict(start="2025-01-01T01:00:00", ms=200_000)])  # 22h de 31/12 em SP
+    rows = run(tmp_path, [dict(start="2025-01-01T01:00:00", ms=200_000)])  # 10 p.m. on Dec 31 in Sao Paulo
     assert rows[0]["split"] == "train" and rows[0]["hour_local"] == 22
 
 
@@ -56,24 +56,24 @@ def test_output_unique_ids_labeled_only(tmp_path):
     assert len(rows) == 2 and len({r["play_id"] for r in rows}) == 2
 
 
-# --- Tarefa 2: features de sessão ----------------------------------------------------------
+# --- Task 2: session features --------------------------------------------------------------
 
 def test_prev_features_ignore_overlapping_play(tmp_path):
     rows = run(tmp_path, [
-        dict(start="2024-03-01T12:00:00", ms=10_000, reason_end="fwdbtn"),     # skip, termina 12:00:10
+        dict(start="2024-03-01T12:00:00", ms=10_000, reason_end="fwdbtn"),     # skip, ends 12:00:10
         dict(start="2024-03-01T12:00:10", ms=300_000, platform_raw="ios"),
-        # ^ outro dispositivo, trackdone (y=0), só termina 12:05:10
-        dict(start="2024-03-01T12:01:00", ms=200_000),                         # começa antes de 12:05:10
+        # ^ another device, trackdone (y=0), only ends at 12:05:10
+        dict(start="2024-03-01T12:01:00", ms=200_000),                         # starts before 12:05:10
     ])
     last = rows[-1]
-    assert last["prev_skip"] == 1                 # vê a 1ª (terminou), não a 2ª (ainda tocando)
-    assert last["session_labeled"] == 1           # se vazasse, seriam 2 e prev_skip seria 0
+    assert last["prev_skip"] == 1                 # sees the 1st (finished), not the 2nd (still playing)
+    assert last["session_labeled"] == 1           # a leak would give 2, and prev_skip would be 0
 
 
 def test_rounding_tolerance(tmp_path):
     rows = run(tmp_path, [
-        dict(start="2024-03-01T12:00:00", ms=5_000, reason_end="fwdbtn"),      # termina 12:00:05
-        dict(start="2024-03-01T12:00:04", ms=200_000),                         # 1 s antes do fim
+        dict(start="2024-03-01T12:00:00", ms=5_000, reason_end="fwdbtn"),      # ends 12:00:05
+        dict(start="2024-03-01T12:00:04", ms=200_000),                         # 1 s before that end
     ])
     assert rows[1]["prev_skip"] == 1
 
@@ -97,7 +97,7 @@ def test_session_start_defaults(tmp_path):
 def test_run_length_resets_on_non_skip(tmp_path):
     rows = run(tmp_path, [
         dict(start="2024-03-01T12:00:00", ms=3_000, reason_end="fwdbtn"),
-        dict(start="2024-03-01T12:00:03", ms=200_000),                         # trackdone zera
+        dict(start="2024-03-01T12:00:03", ms=200_000),                         # trackdone resets the run
         dict(start="2024-03-01T12:03:23", ms=3_000, reason_end="fwdbtn"),
         dict(start="2024-03-01T12:03:26", ms=200_000),
     ])
@@ -119,7 +119,7 @@ def test_prev_context_by_start_order(tmp_path):
     assert rows[1]["prev_reason_end"] == "trackdone"
 
 
-# --- Tarefa 3: afinidade e estado ----------------------------------------------------------
+# --- Task 3: affinity and state -------------------------------------------------------------
 
 def test_own_outcome_never_leaks(tmp_path):
     rows = run(tmp_path, [dict(start="2024-03-01T12:00:00", ms=1_000, reason_end="fwdbtn")])
@@ -152,7 +152,7 @@ def test_smoothing_and_windows(tmp_path):
     plays.append(dict(start="2024-03-20T12:00:00", ms=200_000))
     r = run(tmp_path, plays)[-1]
     assert r["user_skip_rate_30d"] == pytest.approx(1.0)
-    assert r["user_skip_rate_7d"] is None                      # nada nos últimos 7 dias
+    assert r["user_skip_rate_7d"] is None                      # nothing in the last 7 days
     assert r["artist_skip_rate_smooth"] == pytest.approx((2 + 20 * 1.0) / (2 + 20))
     assert r["artist_plays_30d"] == 2
 
@@ -166,11 +166,11 @@ def test_track_history_is_per_track(tmp_path):
     r = rows[-1]
     assert r["track_prior_plays_log"] == pytest.approx(math.log1p(1)) and r["track_prior_labeled"] == 1
     assert r["track_days_since_last"] == pytest.approx(2.0)
-    # p_ref = taxa do usuário em 30 dias = 1 skip / 2 rotulados
+    # p_ref = user's 30-day rate = 1 skip / 2 labeled
     assert r["track_skip_rate_smooth"] == pytest.approx((1 + 20 * 0.5) / (1 + 20))
 
 
-# --- Revisão final: empates e faixa anterior ainda tocando ---------------------------------
+# --- Final review: ties and a previous play still playing --------------------------------
 
 def test_same_start_ties_are_not_each_others_previous(tmp_path):
     rows = run(tmp_path, [
@@ -185,15 +185,15 @@ def test_same_start_ties_are_not_each_others_previous(tmp_path):
 def test_gap_does_not_reveal_unfinished_previous(tmp_path, ms_a, end_a):
     rows = run(tmp_path, [
         dict(start="2024-03-01T12:00:00", ms=ms_a, reason_end=end_a),
-        dict(start="2024-03-01T12:00:10", ms=200_000, platform_raw="ios"),   # A ainda tocando
+        dict(start="2024-03-01T12:00:10", ms=200_000, platform_raw="ios"),   # A still playing
     ])
     assert rows[-1]["gap_prev_seconds"] is None and rows[-1]["same_artist_prev"] is True
 
 
 def test_gap_is_whole_seconds(tmp_path):
-    # a fração de segundo de started_at vem do próprio ms_played: não pode virar feature
+    # the sub-second part of started_at comes from the play's own ms_played: not a feature
     rows = run(tmp_path, [
-        dict(start="2024-03-01T12:00:00", ms=200_000),                        # termina 12:03:20
+        dict(start="2024-03-01T12:00:00", ms=200_000),                        # ends 12:03:20
         dict(start="2024-03-01T12:03:23.400", ms=200_000),
     ])
     assert rows[1]["gap_prev_seconds"] == 3.0
@@ -202,7 +202,7 @@ def test_gap_is_whole_seconds(tmp_path):
 def test_tied_events_resolve_by_latest_end(tmp_path):
     rows = run(tmp_path, [
         dict(start="2024-03-01T12:00:00", ms=0, reason_end="fwdbtn"),
-        dict(start="2024-03-01T12:00:00", ms=3_000, platform_raw="ios"),      # trackdone, termina por último
+        dict(start="2024-03-01T12:00:00", ms=3_000, platform_raw="ios"),      # trackdone, ends last
         dict(start="2024-03-01T12:00:04", ms=200_000),
     ])
     last = rows[-1]

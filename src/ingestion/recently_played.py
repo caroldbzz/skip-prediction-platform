@@ -1,12 +1,12 @@
-"""Job de ingestão: puxa /me/player/recently-played e grava a resposta bruta na camada bronze.
+"""Ingestion job: pulls /me/player/recently-played and writes the raw response to the bronze layer.
 
-Uso:  python src/ingestion/recently_played.py
+Usage:  python src/ingestion/recently_played.py
 
-- A API devolve no máximo as últimas 50 reproduções, então o job precisa rodar
-  com frequência (pelo menos 1x por dia, idealmente a cada poucas horas).
-- Guarda um cursor (timestamp da reprodução mais recente já salva) em
-  data/bronze/recently_played/_state.json e só pede o que veio depois dele.
-- Bronze = dado cru: o JSON é salvo como veio da API, sem transformação.
+- The API returns at most the last 50 plays, so the job must run often
+  (at least daily, ideally every few hours).
+- Keeps a cursor (timestamp of the most recent play already saved) in
+  data/bronze/recently_played/_state.json and only asks for what came after it.
+- Bronze = raw data: the JSON is saved exactly as the API returned it.
 """
 import json
 from datetime import datetime, timezone

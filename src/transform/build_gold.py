@@ -1,22 +1,22 @@
-"""Silver -> gold: rótulo de skip + features point-in-time, uma linha por reprodução rotulada.
+"""Silver -> gold: skip label + point-in-time features, one row per labeled play.
 
-Uso:  python src/transform/build_gold.py
+Usage:  python src/transform/build_gold.py
 
-Entrada:  data/silver/plays.parquet
-Saída:    data/gold/training_set.parquet
+Input:   data/silver/plays.parquet
+Output:  data/gold/training_set.parquet
 
-Regras (ver docs/superpowers/specs/2026-11-26-gold-layer-design.md):
-- Rótulo A: skip = 1 se `reason_end` in (fwdbtn, backbtn) e `ms_played` < 30 s;
-  skip = 0 se `trackdone`; o resto fica sem rótulo (mas continua contando no histórico).
-- Sem vazamento: features só usam o que se sabia quando a faixa COMEÇOU.
-  * "Começou antes" (contagens, artista anterior) usa `started_at`.
-  * Resultado de outra reprodução (rótulo, ms_played) só vale depois de `visible_at`,
-    que é o fim dela com 5 s de tolerância (o `ts` do export tem resolução de 1 s),
-    e nunca antes do próprio início + 1 µs, para uma faixa jamais ver o próprio resultado.
-- Split temporal pelo ano LOCAL do início: <= 2024 treino, 2025 validação, >= 2026 teste.
+Rules (see docs/superpowers/specs/2026-11-26-gold-layer-design.md):
+- Label A: skip = 1 if `reason_end` in (fwdbtn, backbtn) and `ms_played` < 30 s;
+  skip = 0 if `trackdone`; everything else is unlabeled (but still counts in the history).
+- No leakage: features only use what was known when the play STARTED.
+  * "Started earlier" (counts, previous artist) uses `started_at`.
+  * Another play's outcome (label, ms_played) only counts after its `visible_at`,
+    which is its end with a 5 s tolerance (the export's `ts` has 1 s resolution),
+    and never before its own start + 1 us, so a play can never see its own outcome.
+- Temporal split by the LOCAL year of the start: <= 2024 train, 2025 valid, >= 2026 test.
 
-A construção é uma cadeia de views temporárias (gold_base -> ...), cada etapa em uma função,
-para facilitar migrar para modelos dbt depois.
+The build is a chain of temporary views (gold_base -> ...), one function per stage,
+to make a later move to dbt models easy.
 """
 from pathlib import Path
 
@@ -38,7 +38,7 @@ SMOOTHING_M = 20
 
 
 def _stage_base(con: duckdb.DuckDBPyConnection, silver_path: Path) -> None:
-    """gold_base: TODAS as reproduções, com id, rótulo, horário local, split e sessão."""
+    """gold_base: ALL plays, with id, label, local time, split and session."""
     id_parts = ", ".join(f"coalesce(CAST({c} AS VARCHAR), '')" for c in SILVER_COLUMNS)
     con.execute(f"""
     CREATE OR REPLACE TEMP VIEW gold_base AS
@@ -77,20 +77,20 @@ def _stage_base(con: duckdb.DuckDBPyConnection, silver_path: Path) -> None:
 
 
 def _stage_events(con: duckdb.DuckDBPyConnection) -> None:
-    """gold_events: o RESULTADO de cada reprodução, que só fica conhecido em `visible_at`.
+    """gold_events: the OUTCOME of each play, which only becomes known at `visible_at`.
 
-    Guarda somas acumuladas (ordenadas por `visible_at`) para serem buscadas com ASOF JOIN:
-    o evento mais recente com `visible_at <= started_at` da faixa atual traz o estado
-    do histórico naquele instante. RANGE inclui empates, então o ASOF vê sempre o mesmo valor.
-    Valores por linha (y, run_len, ...) seguem a ordem total (visible_at, ended_at, play_id);
-    gold_session_events guarda só a última linha de cada empate, para o ASOF ser determinístico.
+    Holds running sums (ordered by `visible_at`) to be looked up with an ASOF JOIN:
+    the latest event with `visible_at <= started_at` of the current play carries the state
+    of the history at that instant. RANGE includes ties, so the ASOF always sees the same value.
+    Per-row values (y, run_len, ...) follow the total order (visible_at, ended_at, play_id);
+    gold_session_events keeps only the last row of each tie, so the ASOF is deterministic.
     """
     con.execute("""
     CREATE OR REPLACE TEMP VIEW gold_events AS
     WITH ev AS (
         SELECT
             play_id, session_id, artist_name, track_id, visible_at, ended_at, y, ms_played, reason_end,
-            -- grupo de sequência: muda a cada reprodução que NÃO é skip (rotulada 0 ou sem rótulo)
+            -- run group: changes at every play that is NOT a skip (labeled 0 or unlabeled)
             sum(CASE WHEN y = 1 THEN 0 ELSE 1 END) OVER (
                 PARTITION BY session_id ORDER BY visible_at, ended_at, play_id ROWS UNBOUNDED PRECEDING
             ) AS run_group
@@ -124,7 +124,7 @@ def _stage_events(con: duckdb.DuckDBPyConnection) -> None:
         count(y) OVER (ORDER BY visible_at RANGE UNBOUNDED PRECEDING)            AS usr_labeled
     FROM ev
     """)
-    # Empate de visible_at na sessão: vale a reprodução que terminou por último.
+    # Tied visible_at within a session: the play that ended last wins.
     con.execute("""
     CREATE OR REPLACE TEMP VIEW gold_session_events AS
     SELECT * FROM gold_events
@@ -132,8 +132,8 @@ def _stage_events(con: duckdb.DuckDBPyConnection) -> None:
         PARTITION BY session_id, visible_at ORDER BY ended_at DESC, play_id DESC
     ) = 1
     """)
-    # Inícios: o que se sabe de uma faixa assim que ela começa (artista, álbum).
-    # Empate de started_at: uma linha só, escolhida sem olhar resultado.
+    # Starts: what is known about a play as soon as it starts (artist, album).
+    # Tied started_at: a single row, picked without looking at any outcome.
     con.execute("""
     CREATE OR REPLACE TEMP VIEW gold_starts AS
     SELECT session_id, started_at, artist_name, album_name FROM gold_base
@@ -144,16 +144,16 @@ def _stage_events(con: duckdb.DuckDBPyConnection) -> None:
 
 
 def _stage_session(con: duckdb.DuckDBPyConnection) -> None:
-    """gold_session: gold_base + features de sessão.
+    """gold_session: gold_base + session features.
 
-    - prev_* / skip_run_length / session_skip_rate: última reprodução da sessão cujo resultado
-      já era conhecido (ASOF em visible_at), nunca a "anterior na ordem", por causa das
-      sobreposições entre dispositivos.
-    - gap_prev_seconds: desde o fim dessa mesma reprodução já terminada (NULL se nenhuma).
-    - mesmo artista / mesmo álbum: última faixa que começou ESTRITAMENTE antes (artista e
-      álbum já se sabem no início; empates de início não contam como "anterior").
-    - Tempos em segundos inteiros: a fração de segundo de started_at vem do próprio ms_played
-      (o `ts` do export não tem milissegundos), então não pode virar feature.
+    - prev_* / skip_run_length / session_skip_rate: the last play in the session whose outcome
+      was already known (ASOF on visible_at), never "the previous one in order", because of
+      overlaps between devices.
+    - gap_prev_seconds: since the end of that same finished play (NULL if none).
+    - same artist / same album: the last play that started STRICTLY earlier (artist and album
+      are known at the start; plays starting at the same instant never count as "previous").
+    - Whole-second times: the sub-second part of started_at comes from the play's own ms_played
+      (the export's `ts` has no milliseconds), so it must not become a feature.
     """
     con.execute("""
     CREATE OR REPLACE TEMP VIEW gold_session AS
@@ -195,14 +195,14 @@ def _stage_session(con: duckdb.DuckDBPyConnection) -> None:
 
 
 def _stage_history(con: duckdb.DuckDBPyConnection) -> None:
-    """gold_features: gold_session + afinidade (artista, faixa) e estado do usuário.
+    """gold_features: gold_session + affinity (artist, track) and user state.
 
-    - Contagens e "dias desde" usam reproduções que COMEÇARAM antes (EXCLUDE GROUP tira a
-      própria faixa e as que começaram no mesmo instante).
-    - Taxas de skip usam resultados já visíveis (ASOF em gold_events). Janelas de 7/30 dias
-      = acumulado em t menos acumulado em t - janela.
-    - Suavização: (skips + M * p_ref) / (rotulados + M), p_ref = minha taxa em 30 dias
-      naquele momento (nunca a taxa global do dataset).
+    - Counts and "days since" use plays that STARTED earlier (EXCLUDE GROUP drops the
+      play itself and the ones that started at the same instant).
+    - Skip rates use outcomes already visible (ASOF on gold_events). 7/30-day windows
+      = running total at t minus running total at t - window.
+    - Smoothing: (skips + M * p_ref) / (labeled + M), p_ref = my 30-day skip rate
+      at that moment (never the dataset-wide rate).
     """
     excl = "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP"
     con.execute(f"""
@@ -283,8 +283,8 @@ def _stage_history(con: duckdb.DuckDBPyConnection) -> None:
 
 
 def build_training_set(con: duckdb.DuckDBPyConnection, silver_path: str | Path) -> duckdb.DuckDBPyRelation:
-    """Monta a gold a partir da silver e devolve só as reproduções rotuladas."""
-    # Sem isso, o cast para TIMESTAMPTZ usaria o fuso da máquina.
+    """Builds gold from silver and returns only the labeled plays."""
+    # Without this, the cast to TIMESTAMPTZ would use the machine's time zone.
     con.execute("SET TimeZone = 'UTC'")
     _stage_base(con, Path(silver_path))
     _stage_events(con)
@@ -299,22 +299,22 @@ def build_training_set(con: duckdb.DuckDBPyConnection, silver_path: str | Path) 
             ELSE 'test'
         END                                              AS split,
         track_id, artist_name,
-        -- contexto (conhecido no início da faixa)
+        -- context (known when the play starts)
         reason_start, shuffle, device_type, offline, incognito_mode,
         hour(local_started_at)                           AS hour_local,
         isodow(local_started_at)                         AS dow_local,
         isodow(local_started_at) >= 6                    AS is_weekend,
-        -- sessão
+        -- session
         prev_skip, prev_ms_played_log, prev_reason_end, skip_run_length,
         session_position, session_minutes, session_skip_rate, session_labeled,
         gap_prev_seconds, same_artist_prev, same_album_prev,
-        -- afinidade
+        -- affinity
         artist_prior_plays_log, artist_first_time, artist_skip_rate_smooth, artist_prior_labeled,
         track_prior_plays_log, track_skip_rate_smooth, track_prior_labeled,
         artist_days_since_last, track_days_since_last, artist_plays_30d,
-        -- estado
+        -- state
         user_skip_rate_7d, user_skip_rate_30d, user_plays_24h,
-        -- metadado de avaliação
+        -- evaluation metadata
         first_decision
     FROM gold_features
     WHERE y IS NOT NULL
