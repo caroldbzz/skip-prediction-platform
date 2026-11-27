@@ -39,13 +39,14 @@ SMOOTHING_M = 20
 
 def _stage_base(con: duckdb.DuckDBPyConnection, silver_path: Path) -> None:
     """gold_base: ALL plays, with id, label, local time, split and session."""
-    id_parts = ", ".join(f"coalesce(CAST({c} AS VARCHAR), '')" for c in SILVER_COLUMNS)
+    # JSON keeps NULL and '' apart and escapes separators, so distinct rows never share an id
+    id_struct = ", ".join(f"{c} := {c}" for c in SILVER_COLUMNS)
     con.execute(f"""
     CREATE OR REPLACE TEMP VIEW gold_base AS
     WITH plays AS (
         SELECT
             *,
-            md5(concat_ws('|', {id_parts}))                                    AS play_id,
+            md5(CAST(to_json(struct_pack({id_struct})) AS VARCHAR))            AS play_id,
             CASE
                 WHEN reason_end IN ('fwdbtn', 'backbtn') AND ms_played < 30000 THEN 1
                 WHEN reason_end = 'trackdone'                                  THEN 0
@@ -166,7 +167,11 @@ def _stage_session(con: duckdb.DuckDBPyConnection) -> None:
             coalesce(e.run_len, 0) AS skip_run_length,
             e.sess_skips,
             coalesce(e.sess_labeled, 0) AS session_labeled,
-            floor(epoch(b.started_at - e.ended_at)) AS gap_prev_seconds
+            -- clamped at 0: within the tolerance the sign only reflects 1 s rounding,
+            -- which depends on the play's own ms_played
+            -- (DuckDB's greatest() skips NULLs, so keep NULL explicitly when nothing was known)
+            CASE WHEN e.ended_at IS NOT NULL
+                 THEN greatest(floor(epoch(b.started_at - e.ended_at)), 0) END AS gap_prev_seconds
         FROM gold_base b
         ASOF LEFT JOIN gold_session_events e
             ON b.session_id = e.session_id AND b.started_at >= e.visible_at
@@ -189,7 +194,10 @@ def _stage_session(con: duckdb.DuckDBPyConnection) -> None:
         )                                                             AS session_position,
         floor(epoch(started_at - min(started_at) OVER (PARTITION BY session_id))) / 60.0
                                                                       AS session_minutes,
-        coalesce(prev_skip, 0) <> 1                                   AS first_decision
+        -- a skip logged in the same instant may have come right before: order unknowable
+        coalesce(prev_skip, 0) <> 1
+            AND sum(coalesce(y, 0)) OVER (PARTITION BY session_id, started_at) - coalesce(y, 0) = 0
+                                                                      AS first_decision
     FROM started
     """)
 
@@ -272,8 +280,8 @@ def _stage_history(con: duckdb.DuckDBPyConnection) -> None:
         ln(1 + artist_prior_plays)                                           AS artist_prior_plays_log,
         artist_prior_plays = 0                                               AS artist_first_time,
         ln(1 + track_prior_plays)                                            AS track_prior_plays_log,
-        epoch(started_at - artist_last_start) / 86400.0                      AS artist_days_since_last,
-        epoch(started_at - track_last_start) / 86400.0                       AS track_days_since_last,
+        floor(epoch(started_at - artist_last_start)) / 86400.0               AS artist_days_since_last,
+        floor(epoch(started_at - track_last_start)) / 86400.0                AS track_days_since_last,
         (art_skips + {SMOOTHING_M} * coalesce(user_skip_rate_30d, user_skip_rate_all, 0.5))
             / (artist_prior_labeled + {SMOOTHING_M})                         AS artist_skip_rate_smooth,
         (trk_skips + {SMOOTHING_M} * coalesce(user_skip_rate_30d, user_skip_rate_all, 0.5))
@@ -335,6 +343,11 @@ FEATURES = [
 ]
 
 
+def _pct(v: float | None) -> str:
+    """Percent with one decimal, or 'n/a' when an aggregate came back NULL."""
+    return "n/a" if v is None else f"{v:.1%}"
+
+
 def main() -> None:
     GOLD_DIR.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect()
@@ -343,20 +356,20 @@ def main() -> None:
 
     src = f"read_parquet('{OUT.as_posix()}')"
     n, skip = con.execute(f"SELECT count(*), avg(y) FROM {src}").fetchone()
-    print(f"Gold gravada em {OUT}: {n:,} plays rotulados, skip {skip:.1%}")
+    print(f"Gold gravada em {OUT}: {n:,} plays rotulados, skip {_pct(skip)}")
 
     print("\nsplit | plays | skip | primeiras decisoes | skip nelas")
     for row in con.execute(f"""
         SELECT split, count(*), avg(y), avg(first_decision::INT), avg(y) FILTER (WHERE first_decision)
         FROM {src} GROUP BY 1 ORDER BY min(started_at)
     """).fetchall():
-        print(f"{row[0]:<5} | {row[1]:>7,} | {row[2]:.1%} | {row[3]:.1%} | {row[4]:.1%}")
+        print(f"{row[0]:<5} | {row[1]:>7,} | {_pct(row[2])} | {_pct(row[3])} | {_pct(row[4])}")
 
     print("\nskip por prev_skip:", [
-        (k, f"{v:.1%}") for k, v in con.execute(
+        (k, _pct(v)) for k, v in con.execute(
             f"SELECT prev_skip, avg(y) FROM {src} GROUP BY 1 ORDER BY 1 NULLS LAST").fetchall()])
     print("skip por artist_first_time:", [
-        (k, f"{v:.1%}") for k, v in con.execute(
+        (k, _pct(v)) for k, v in con.execute(
             f"SELECT artist_first_time, avg(y) FROM {src} GROUP BY 1 ORDER BY 1").fetchall()])
 
     nulls = con.execute(
@@ -364,7 +377,7 @@ def main() -> None:
     ).fetchone()
     print("\n% nulo por feature:")
     for c, v in zip(FEATURES, nulls):
-        print(f"  {c:<26} {v:.1%}")
+        print(f"  {c:<26} {_pct(v)}")
 
 
 if __name__ == "__main__":

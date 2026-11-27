@@ -16,7 +16,7 @@ Build `data/gold/training_set.parquet`: one row per **labeled** music play, with
 ## Constraints
 
 - Windows, Python 3.11 via `.venv/Scripts/python`, run from the repo root, scripts run as files (CLAUDE.md).
-- DuckDB 2.0 + Parquet, same style as `src/transform/build_silver_plays.py`. Comments and docstrings in Portuguese.
+- DuckDB 2.0 + Parquet, same style as `src/transform/build_silver_plays.py`. Comments and docstrings in English (owner's rule since 2026-11-26).
 - Privacy: tests use a small synthetic silver table built in the test; `data/` is never committed.
 
 ## Approaches considered
@@ -60,7 +60,7 @@ The owner picked 1.
 | Session | `skip_run_length` | Consecutive `y = 1` among known plays in the session, ending at that play |
 | Session | `session_position`, `session_minutes` | Plays started earlier in the session; minutes since the session's first `started_at` |
 | Session | `session_skip_rate`, `session_labeled` | Skips / labeled among known plays in the session (NULL when 0 labeled) |
-| Session | `gap_prev_seconds` | Whole seconds from the `ended_at` of the same known play as `prev_skip` (NULL if none). Changed after review: measuring from the previous play by start order leaked a still-playing play's `ms_played` |
+| Session | `gap_prev_seconds` | Whole seconds from the `ended_at` of the same known play as `prev_skip`, clamped at 0 (NULL if none). Changed after review: measuring from the previous play by start order leaked a still-playing play's `ms_played` |
 | Session | `same_artist_prev`, `same_album_prev` | Versus the last play in the session that started strictly earlier (same-start ties never count) |
 | Affinity | `artist_prior_plays_log`, `artist_first_time` | Plays of this artist started earlier |
 | Affinity | `artist_skip_rate_smooth`, `artist_prior_labeled` | From known outcomes of this artist; smoothing below |
@@ -76,11 +76,12 @@ Excluded plays (unlabeled) still count in every history feature; only the output
 
 ### Evaluation metadata (not features)
 
-`play_id`, `started_at`, `ended_at`, `session_id`, `y`, `split` (`train`/`valid`/`test`), `first_decision` (`prev_skip` is not 1, i.e. 0 or NULL), plus `track_id` and `artist_name` for later joins. The model must not train on these.
+`play_id`, `started_at`, `ended_at`, `session_id`, `y`, `split` (`train`/`valid`/`test`), `first_decision` (`prev_skip` is not 1, i.e. 0 or NULL, and no other skip was logged in the same session at the same instant, since the order of same-second browsing skips is unknowable), plus `track_id` and `artist_name` for later joins. The model must not train on these.
 
 ### Implementation notes
 
-- Time-difference features are floored to whole seconds: silver's `started_at` gets its sub-second part from the play's own `ms_played` (`ts` has no milliseconds).
+- Time-difference features (`gap_prev_seconds`, `session_minutes`, `*_days_since_last`) are floored to whole seconds: silver's `started_at` gets its sub-second part from the play's own `ms_played` (`ts` has no milliseconds). `gap_prev_seconds` is also clamped at 0, because within the 5 s tolerance its sign only reflects that rounding.
+- `play_id` = `md5` of the row as JSON (`to_json(struct_pack(...))`), which keeps NULL and '' apart and escapes separators.
 - Ties: events with the same `visible_at` in a session resolve to the one that ended last; per-row values follow the total order `visible_at, ended_at, play_id`. The build is deterministic across thread counts.
 
 - "Started earlier" counts: window functions over the start order with frames that exclude the current row (`ROWS ... 1 PRECEDING`, or `RANGE ... EXCLUDE CURRENT ROW` for time windows).

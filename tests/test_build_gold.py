@@ -235,3 +235,45 @@ def test_build_is_deterministic_across_threads(tmp_path):
         con.execute(f"SET threads = {threads}")
         results.append(sorted(build_training_set(con, path).fetchall(), key=lambda r: r[0]))
     assert results[0] == results[1]
+
+
+# --- Second review: rounding leaks, same-second ties, play_id ------------------------------
+
+def test_days_since_is_whole_seconds(tmp_path):
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=200_000, artist_name="x"),
+        dict(start="2024-03-02T12:00:00.600", ms=200_000, artist_name="x"),
+    ])
+    assert rows[1]["artist_days_since_last"] == 1.0 and rows[1]["track_days_since_last"] is None
+
+
+def test_gap_is_never_negative(tmp_path):
+    # rounding/crossfade overlap within the tolerance: the sign would encode the play's own ms_played
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=200_000),                        # ends 12:03:20
+        dict(start="2024-03-01T12:03:19.400", ms=200_000),
+    ])
+    assert rows[1]["prev_skip"] == 0 and rows[1]["gap_prev_seconds"] == 0.0
+
+
+def test_same_start_skips_are_not_first_decisions(tmp_path):
+    # two browsing skips logged in the same second: their order is unknowable
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=200_000),
+        dict(start="2024-03-01T12:03:20", ms=0, reason_end="fwdbtn"),
+        dict(start="2024-03-01T12:03:20", ms=0, reason_end="fwdbtn", platform_raw="ios"),
+    ])
+    assert [r["first_decision"] for r in rows] == [True, False, False]
+
+
+def test_play_id_distinguishes_null_and_empty(tmp_path):
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=200_000, album_name=None, track_id="t", track_name="n"),
+        dict(start="2024-03-01T12:00:00", ms=200_000, album_name="", track_id="t", track_name="n"),
+    ])
+    assert len(rows) == 2 and rows[0]["play_id"] != rows[1]["play_id"]
+
+
+def test_pct_formats_missing_values():
+    from build_gold import _pct
+    assert _pct(None) == "n/a" and _pct(0.4251) == "42.5%"

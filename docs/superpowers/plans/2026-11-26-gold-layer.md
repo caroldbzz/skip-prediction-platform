@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Run everything from the repo root with `.venv/Scripts/python`; scripts run as files, not modules.
-- Comments and docstrings in Portuguese; README in English.
+- Comments and docstrings in English (owner's rule since 2026-11-26; the plan originally said Portuguese).
 - Tests use synthetic plays only, never `data/`. Never commit `data/`, `.env`, `.spotify_cache`.
 - Label A: `y = 1` if `reason_end IN ('fwdbtn','backbtn') AND ms_played < 30000`; `y = 0` if `reason_end = 'trackdone'`; else unlabeled (NULL).
 - Session break: `started_at` more than 30 min after the running max `ended_at` of all earlier plays.
