@@ -54,3 +54,66 @@ def test_output_unique_ids_labeled_only(tmp_path):
         dict(start="2024-03-01T12:10:00", ms=1_000, reason_end="logout"),
     ])
     assert len(rows) == 2 and len({r["play_id"] for r in rows}) == 2
+
+
+# --- Tarefa 2: features de sessão ----------------------------------------------------------
+
+def test_prev_features_ignore_overlapping_play(tmp_path):
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=10_000, reason_end="fwdbtn"),     # skip, termina 12:00:10
+        dict(start="2024-03-01T12:00:10", ms=300_000, platform_raw="ios"),
+        # ^ outro dispositivo, trackdone (y=0), só termina 12:05:10
+        dict(start="2024-03-01T12:01:00", ms=200_000),                         # começa antes de 12:05:10
+    ])
+    last = rows[-1]
+    assert last["prev_skip"] == 1                 # vê a 1ª (terminou), não a 2ª (ainda tocando)
+    assert last["session_labeled"] == 1           # se vazasse, seriam 2 e prev_skip seria 0
+
+
+def test_rounding_tolerance(tmp_path):
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=5_000, reason_end="fwdbtn"),      # termina 12:00:05
+        dict(start="2024-03-01T12:00:04", ms=200_000),                         # 1 s antes do fim
+    ])
+    assert rows[1]["prev_skip"] == 1
+
+
+def test_zero_ms_browsing_skip_visible_to_next(tmp_path):
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=0, reason_end="fwdbtn"),
+        dict(start="2024-03-01T12:00:00.001", ms=0, reason_end="fwdbtn"),
+        dict(start="2024-03-01T12:00:00.002", ms=200_000),
+    ])
+    assert rows[0]["y"] == 1 and rows[2]["prev_skip"] == 1 and rows[2]["skip_run_length"] == 2
+
+
+def test_session_start_defaults(tmp_path):
+    rows = run(tmp_path, [dict(start="2024-03-01T12:00:00", ms=200_000)])
+    r = rows[0]
+    assert r["prev_skip"] is None and r["session_position"] == 0
+    assert r["session_skip_rate"] is None and r["first_decision"] is True
+
+
+def test_run_length_resets_on_non_skip(tmp_path):
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=3_000, reason_end="fwdbtn"),
+        dict(start="2024-03-01T12:00:03", ms=200_000),                         # trackdone zera
+        dict(start="2024-03-01T12:03:23", ms=3_000, reason_end="fwdbtn"),
+        dict(start="2024-03-01T12:03:26", ms=200_000),
+    ])
+    assert rows[-1]["skip_run_length"] == 1 and rows[-1]["session_position"] == 3
+    assert rows[-1]["session_skip_rate"] == pytest.approx(2 / 3)
+    assert rows[-1]["first_decision"] is False
+
+
+def test_prev_context_by_start_order(tmp_path):
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=200_000, artist_name="x", album_name="ab"),
+        dict(start="2024-03-01T12:03:30", ms=200_000, artist_name="x", album_name="ab"),
+        dict(start="2024-03-01T12:07:00", ms=200_000, artist_name="y", album_name="ab"),
+    ])
+    assert rows[1]["same_artist_prev"] is True and rows[1]["gap_prev_seconds"] == pytest.approx(10.0)
+    assert rows[2]["same_artist_prev"] is False and rows[2]["same_album_prev"] is True
+    assert rows[1]["session_minutes"] == pytest.approx(3.5)
+    assert rows[1]["prev_ms_played_log"] == pytest.approx(math.log1p(200_000))
+    assert rows[1]["prev_reason_end"] == "trackdone"
