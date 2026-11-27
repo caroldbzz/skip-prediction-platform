@@ -1,0 +1,9 @@
+# Dependências de análise (notebooks). Não entram nas imagens de produção.
+-r requirements.txt
+pandas>=2.2
+matplotlib>=3.9
+ipykernel>=6.29
+nbconvert>=7.16
+nbformat>=5.10
+nbstripout>=0.7
+pytest>=8
