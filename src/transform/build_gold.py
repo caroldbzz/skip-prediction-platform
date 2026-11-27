@@ -34,6 +34,7 @@ SILVER_COLUMNS = [
 
 SESSION_GAP = "INTERVAL 30 MINUTE"
 VISIBILITY_TOLERANCE = "INTERVAL 5 SECOND"
+SMOOTHING_M = 20
 
 
 def _stage_base(con: duckdb.DuckDBPyConnection, silver_path: Path) -> None:
@@ -86,7 +87,7 @@ def _stage_events(con: duckdb.DuckDBPyConnection) -> None:
     CREATE OR REPLACE TEMP VIEW gold_events AS
     WITH ev AS (
         SELECT
-            play_id, session_id, visible_at, y, ms_played, reason_end,
+            play_id, session_id, artist_name, track_id, visible_at, y, ms_played, reason_end,
             -- grupo de sequência: muda a cada reprodução que NÃO é skip (rotulada 0 ou sem rótulo)
             sum(CASE WHEN y = 1 THEN 0 ELSE 1 END) OVER (
                 PARTITION BY session_id ORDER BY visible_at, play_id ROWS UNBOUNDED PRECEDING
@@ -103,7 +104,21 @@ def _stage_events(con: duckdb.DuckDBPyConnection) -> None:
         ) AS sess_skips,
         count(y) OVER (
             PARTITION BY session_id ORDER BY visible_at RANGE UNBOUNDED PRECEDING
-        ) AS sess_labeled
+        ) AS sess_labeled,
+        sum(coalesce(y, 0)) OVER (
+            PARTITION BY artist_name ORDER BY visible_at RANGE UNBOUNDED PRECEDING
+        ) AS art_skips,
+        count(y) OVER (
+            PARTITION BY artist_name ORDER BY visible_at RANGE UNBOUNDED PRECEDING
+        ) AS art_labeled,
+        sum(coalesce(y, 0)) OVER (
+            PARTITION BY track_id ORDER BY visible_at RANGE UNBOUNDED PRECEDING
+        ) AS trk_skips,
+        count(y) OVER (
+            PARTITION BY track_id ORDER BY visible_at RANGE UNBOUNDED PRECEDING
+        ) AS trk_labeled,
+        sum(coalesce(y, 0)) OVER (ORDER BY visible_at RANGE UNBOUNDED PRECEDING) AS usr_skips,
+        count(y) OVER (ORDER BY visible_at RANGE UNBOUNDED PRECEDING)            AS usr_labeled
     FROM ev
     """)
 
@@ -149,6 +164,94 @@ def _stage_session(con: duckdb.DuckDBPyConnection) -> None:
     """)
 
 
+def _stage_history(con: duckdb.DuckDBPyConnection) -> None:
+    """gold_features: gold_session + afinidade (artista, faixa) e estado do usuário.
+
+    - Contagens e "dias desde" usam reproduções que COMEÇARAM antes (EXCLUDE GROUP tira a
+      própria faixa e as que começaram no mesmo instante).
+    - Taxas de skip usam resultados já visíveis (ASOF em gold_events). Janelas de 7/30 dias
+      = acumulado em t menos acumulado em t - janela.
+    - Suavização: (skips + M * p_ref) / (rotulados + M), p_ref = minha taxa em 30 dias
+      naquele momento (nunca a taxa global do dataset).
+    """
+    excl = "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP"
+    con.execute(f"""
+    CREATE OR REPLACE TEMP VIEW gold_features AS
+    WITH counts AS (
+        SELECT
+            *,
+            count(*) OVER (PARTITION BY artist_name ORDER BY started_at {excl})        AS artist_prior_plays,
+            max(started_at) OVER (PARTITION BY artist_name ORDER BY started_at {excl}) AS artist_last_start,
+            count(*) OVER (
+                PARTITION BY artist_name ORDER BY started_at
+                RANGE BETWEEN INTERVAL 30 DAY PRECEDING AND CURRENT ROW EXCLUDE GROUP
+            )                                                                          AS artist_plays_30d,
+            count(*) OVER (PARTITION BY track_id ORDER BY started_at {excl})           AS track_prior_plays,
+            max(started_at) OVER (PARTITION BY track_id ORDER BY started_at {excl})    AS track_last_start,
+            count(*) OVER (
+                ORDER BY started_at
+                RANGE BETWEEN INTERVAL 24 HOUR PRECEDING AND CURRENT ROW EXCLUDE GROUP
+            )                                                                          AS user_plays_24h,
+            started_at - INTERVAL 7 DAY                                                AS t_minus_7d,
+            started_at - INTERVAL 30 DAY                                               AS t_minus_30d
+        FROM gold_session
+    ),
+    art AS (
+        SELECT c.play_id, e.art_skips, e.art_labeled
+        FROM counts c ASOF LEFT JOIN gold_events e
+            ON c.artist_name = e.artist_name AND c.started_at >= e.visible_at
+    ),
+    trk AS (
+        SELECT c.play_id, e.trk_skips, e.trk_labeled
+        FROM counts c ASOF LEFT JOIN gold_events e
+            ON c.track_id = e.track_id AND c.started_at >= e.visible_at
+    ),
+    usr_now AS (
+        SELECT c.play_id, e.usr_skips, e.usr_labeled
+        FROM counts c ASOF LEFT JOIN gold_events e ON c.started_at >= e.visible_at
+    ),
+    usr_7d AS (
+        SELECT c.play_id, e.usr_skips, e.usr_labeled
+        FROM counts c ASOF LEFT JOIN gold_events e ON c.t_minus_7d >= e.visible_at
+    ),
+    usr_30d AS (
+        SELECT c.play_id, e.usr_skips, e.usr_labeled
+        FROM counts c ASOF LEFT JOIN gold_events e ON c.t_minus_30d >= e.visible_at
+    ),
+    joined AS (
+        SELECT
+            c.*,
+            coalesce(art.art_skips, 0)   AS art_skips,
+            coalesce(art.art_labeled, 0) AS artist_prior_labeled,
+            coalesce(trk.trk_skips, 0)   AS trk_skips,
+            coalesce(trk.trk_labeled, 0) AS track_prior_labeled,
+            (coalesce(n.usr_skips, 0) - coalesce(w7.usr_skips, 0))
+                / nullif(coalesce(n.usr_labeled, 0) - coalesce(w7.usr_labeled, 0), 0)   AS user_skip_rate_7d,
+            (coalesce(n.usr_skips, 0) - coalesce(w30.usr_skips, 0))
+                / nullif(coalesce(n.usr_labeled, 0) - coalesce(w30.usr_labeled, 0), 0) AS user_skip_rate_30d,
+            n.usr_skips / nullif(n.usr_labeled, 0)                                     AS user_skip_rate_all
+        FROM counts c
+        JOIN art USING (play_id)
+        JOIN trk USING (play_id)
+        JOIN usr_now n USING (play_id)
+        JOIN usr_7d w7 USING (play_id)
+        JOIN usr_30d w30 USING (play_id)
+    )
+    SELECT
+        *,
+        ln(1 + artist_prior_plays)                                           AS artist_prior_plays_log,
+        artist_prior_plays = 0                                               AS artist_first_time,
+        ln(1 + track_prior_plays)                                            AS track_prior_plays_log,
+        epoch(started_at - artist_last_start) / 86400.0                      AS artist_days_since_last,
+        epoch(started_at - track_last_start) / 86400.0                       AS track_days_since_last,
+        (art_skips + {SMOOTHING_M} * coalesce(user_skip_rate_30d, user_skip_rate_all, 0.5))
+            / (artist_prior_labeled + {SMOOTHING_M})                         AS artist_skip_rate_smooth,
+        (trk_skips + {SMOOTHING_M} * coalesce(user_skip_rate_30d, user_skip_rate_all, 0.5))
+            / (track_prior_labeled + {SMOOTHING_M})                          AS track_skip_rate_smooth
+    FROM joined
+    """)
+
+
 def build_training_set(con: duckdb.DuckDBPyConnection, silver_path: str | Path) -> duckdb.DuckDBPyRelation:
     """Monta a gold a partir da silver e devolve só as reproduções rotuladas."""
     # Sem isso, o cast para TIMESTAMPTZ usaria o fuso da máquina.
@@ -156,6 +259,7 @@ def build_training_set(con: duckdb.DuckDBPyConnection, silver_path: str | Path) 
     _stage_base(con, Path(silver_path))
     _stage_events(con)
     _stage_session(con)
+    _stage_history(con)
     return con.sql("""
     SELECT
         play_id, started_at, ended_at, session_id, y,
@@ -174,9 +278,15 @@ def build_training_set(con: duckdb.DuckDBPyConnection, silver_path: str | Path) 
         prev_skip, prev_ms_played_log, prev_reason_end, skip_run_length,
         session_position, session_minutes, session_skip_rate, session_labeled,
         gap_prev_seconds, same_artist_prev, same_album_prev,
+        -- afinidade
+        artist_prior_plays_log, artist_first_time, artist_skip_rate_smooth, artist_prior_labeled,
+        track_prior_plays_log, track_skip_rate_smooth, track_prior_labeled,
+        artist_days_since_last, track_days_since_last, artist_plays_30d,
+        -- estado
+        user_skip_rate_7d, user_skip_rate_30d, user_plays_24h,
         -- metadado de avaliação
         first_decision
-    FROM gold_session
+    FROM gold_features
     WHERE y IS NOT NULL
     ORDER BY started_at, ended_at, play_id
     """)

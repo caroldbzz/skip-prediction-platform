@@ -117,3 +117,54 @@ def test_prev_context_by_start_order(tmp_path):
     assert rows[1]["session_minutes"] == pytest.approx(3.5)
     assert rows[1]["prev_ms_played_log"] == pytest.approx(math.log1p(200_000))
     assert rows[1]["prev_reason_end"] == "trackdone"
+
+
+# --- Tarefa 3: afinidade e estado ----------------------------------------------------------
+
+def test_own_outcome_never_leaks(tmp_path):
+    rows = run(tmp_path, [dict(start="2024-03-01T12:00:00", ms=1_000, reason_end="fwdbtn")])
+    r = rows[0]
+    assert r["artist_prior_labeled"] == 0 and r["track_prior_labeled"] == 0
+    assert r["user_skip_rate_30d"] is None and r["artist_skip_rate_smooth"] == pytest.approx(0.5)
+
+
+def test_unlabeled_counts_in_plays_not_in_labeled(tmp_path):
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=100_000, reason_end="endplay"),
+        dict(start="2024-03-02T12:00:00", ms=200_000),
+    ])
+    r = rows[-1]
+    assert r["artist_prior_plays_log"] == pytest.approx(math.log1p(1))
+    assert r["artist_prior_labeled"] == 0 and r["artist_first_time"] is False
+    assert r["artist_days_since_last"] == pytest.approx(1.0)
+
+
+def test_same_start_ties_do_not_count_each_other(tmp_path):
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=200_000),
+        dict(start="2024-03-01T12:00:00", ms=200_000, platform_raw="ios"),
+    ])
+    assert all(r["artist_first_time"] is True and r["user_plays_24h"] == 0 for r in rows)
+
+
+def test_smoothing_and_windows(tmp_path):
+    plays = [dict(start=f"2024-03-{d:02d}T12:00:00", ms=3_000, reason_end="fwdbtn") for d in (1, 2)]
+    plays.append(dict(start="2024-03-20T12:00:00", ms=200_000))
+    r = run(tmp_path, plays)[-1]
+    assert r["user_skip_rate_30d"] == pytest.approx(1.0)
+    assert r["user_skip_rate_7d"] is None                      # nada nos últimos 7 dias
+    assert r["artist_skip_rate_smooth"] == pytest.approx((2 + 20 * 1.0) / (2 + 20))
+    assert r["artist_plays_30d"] == 2
+
+
+def test_track_history_is_per_track(tmp_path):
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=3_000, reason_end="fwdbtn", track_id="same"),
+        dict(start="2024-03-01T12:00:03", ms=200_000, track_id="other"),
+        dict(start="2024-03-03T12:00:00", ms=200_000, track_id="same"),
+    ])
+    r = rows[-1]
+    assert r["track_prior_plays_log"] == pytest.approx(math.log1p(1)) and r["track_prior_labeled"] == 1
+    assert r["track_days_since_last"] == pytest.approx(2.0)
+    # p_ref = taxa do usuário em 30 dias = 1 skip / 2 rotulados
+    assert r["track_skip_rate_smooth"] == pytest.approx((1 + 20 * 0.5) / (1 + 20))
