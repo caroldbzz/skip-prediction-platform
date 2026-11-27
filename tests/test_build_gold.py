@@ -168,3 +168,70 @@ def test_track_history_is_per_track(tmp_path):
     assert r["track_days_since_last"] == pytest.approx(2.0)
     # p_ref = taxa do usuário em 30 dias = 1 skip / 2 rotulados
     assert r["track_skip_rate_smooth"] == pytest.approx((1 + 20 * 0.5) / (1 + 20))
+
+
+# --- Revisão final: empates e faixa anterior ainda tocando ---------------------------------
+
+def test_same_start_ties_are_not_each_others_previous(tmp_path):
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=200_000, artist_name="x"),
+        dict(start="2024-03-01T12:00:00", ms=250_000, artist_name="x", platform_raw="ios"),
+    ])
+    for r in rows:
+        assert r["same_artist_prev"] is None and r["gap_prev_seconds"] is None
+
+
+@pytest.mark.parametrize("ms_a, end_a", [(20_000, "fwdbtn"), (200_000, "trackdone")])
+def test_gap_does_not_reveal_unfinished_previous(tmp_path, ms_a, end_a):
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=ms_a, reason_end=end_a),
+        dict(start="2024-03-01T12:00:10", ms=200_000, platform_raw="ios"),   # A ainda tocando
+    ])
+    assert rows[-1]["gap_prev_seconds"] is None and rows[-1]["same_artist_prev"] is True
+
+
+def test_gap_is_whole_seconds(tmp_path):
+    # a fração de segundo de started_at vem do próprio ms_played: não pode virar feature
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=200_000),                        # termina 12:03:20
+        dict(start="2024-03-01T12:03:23.400", ms=200_000),
+    ])
+    assert rows[1]["gap_prev_seconds"] == 3.0
+
+
+def test_tied_events_resolve_by_latest_end(tmp_path):
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=0, reason_end="fwdbtn"),
+        dict(start="2024-03-01T12:00:00", ms=3_000, platform_raw="ios"),      # trackdone, termina por último
+        dict(start="2024-03-01T12:00:04", ms=200_000),
+    ])
+    last = rows[-1]
+    assert last["prev_skip"] == 0 and last["skip_run_length"] == 0 and last["session_labeled"] == 2
+
+
+def test_same_second_browsing_skips_count_in_run(tmp_path):
+    rows = run(tmp_path, [
+        dict(start="2024-03-01T12:00:00", ms=0, reason_end="fwdbtn"),
+        dict(start="2024-03-01T12:00:00", ms=0, reason_end="fwdbtn", platform_raw="ios"),
+        dict(start="2024-03-01T12:00:01", ms=200_000),
+    ])
+    assert rows[-1]["prev_skip"] == 1 and rows[-1]["skip_run_length"] == 2
+
+
+def test_build_is_deterministic_across_threads(tmp_path):
+    import duckdb
+    from conftest import make_silver
+    from build_gold import build_training_set
+    plays = []
+    for i in range(60):
+        base = f"2024-03-01T{10 + i // 30:02d}:{(i % 30) * 2:02d}:00"
+        plays += [dict(start=base, ms=0, reason_end="fwdbtn"),
+                  dict(start=base, ms=1_000, reason_end="trackdone", platform_raw="ios"),
+                  dict(start=base, ms=2_000, reason_end="backbtn", platform_raw="web")]
+    path = make_silver(tmp_path, plays)
+    results = []
+    for threads in (1, 8):
+        con = duckdb.connect()
+        con.execute(f"SET threads = {threads}")
+        results.append(sorted(build_training_set(con, path).fetchall(), key=lambda r: r[0]))
+    assert results[0] == results[1]
