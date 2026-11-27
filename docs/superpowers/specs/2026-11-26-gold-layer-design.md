@@ -60,8 +60,8 @@ The owner picked 1.
 | Session | `skip_run_length` | Consecutive `y = 1` among known plays in the session, ending at that play |
 | Session | `session_position`, `session_minutes` | Plays started earlier in the session; minutes since the session's first `started_at` |
 | Session | `session_skip_rate`, `session_labeled` | Skips / labeled among known plays in the session (NULL when 0 labeled) |
-| Session | `gap_prev_seconds` | `started_at` minus the previous play's `ended_at` (previous by start order) |
-| Session | `same_artist_prev`, `same_album_prev` | Versus the previous play by start order in the session |
+| Session | `gap_prev_seconds` | Whole seconds from the `ended_at` of the same known play as `prev_skip` (NULL if none). Changed after review: measuring from the previous play by start order leaked a still-playing play's `ms_played` |
+| Session | `same_artist_prev`, `same_album_prev` | Versus the last play in the session that started strictly earlier (same-start ties never count) |
 | Affinity | `artist_prior_plays_log`, `artist_first_time` | Plays of this artist started earlier |
 | Affinity | `artist_skip_rate_smooth`, `artist_prior_labeled` | From known outcomes of this artist; smoothing below |
 | Affinity | `track_prior_plays_log`, `track_skip_rate_smooth`, `track_prior_labeled` | Same, per `track_id` |
@@ -79,6 +79,9 @@ Excluded plays (unlabeled) still count in every history feature; only the output
 `play_id`, `started_at`, `ended_at`, `session_id`, `y`, `split` (`train`/`valid`/`test`), `first_decision` (`prev_skip` is not 1, i.e. 0 or NULL), plus `track_id` and `artist_name` for later joins. The model must not train on these.
 
 ### Implementation notes
+
+- Time-difference features are floored to whole seconds: silver's `started_at` gets its sub-second part from the play's own `ms_played` (`ts` has no milliseconds).
+- Ties: events with the same `visible_at` in a session resolve to the one that ended last; per-row values follow the total order `visible_at, ended_at, play_id`. The build is deterministic across thread counts.
 
 - "Started earlier" counts: window functions over the start order with frames that exclude the current row (`ROWS ... 1 PRECEDING`, or `RANGE ... EXCLUDE CURRENT ROW` for time windows).
 - Outcome-based features: give every play a `visible_at = greatest(ended_at - INTERVAL 5 SECOND, started_at + INTERVAL 1 MICROSECOND)`. Build an outcome-event table ordered by `visible_at` with cumulative sums per key (artist, track, session, user), then `ASOF JOIN ... ON <equality keys> AND event.visible_at <= play.started_at`. DuckDB's ASOF allows only one inequality, and this single one covers both rules: the 5 s rounding tolerance, and a play never seeing its own outcome (its `visible_at` is always after its own `started_at`, even when `ms_played < 5 s`). Windowed rates (7d, 30d) = the difference of two ASOF lookups (at *t* and at *t* − window).
